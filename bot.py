@@ -118,7 +118,7 @@ def ask_gemini_ai(pair_name, r1, r5, v1, v5, external_signal=None):
         f"Ասա՝ արդյոք խորհուրդ ես տալիս հենց հիմա մտնել գործարքի մեջ (BUY/SELL/ՍՊԱՍԵԼ), ինչու, և նշիր գլխավոր ռիսկը։"
     )
     try:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={GEMINI_API_KEY}"
         resp = requests.post(
             url,
             json={"contents": [{"parts": [{"text": prompt}]}]},
