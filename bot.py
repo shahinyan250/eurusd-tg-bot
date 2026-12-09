@@ -1,161 +1,114 @@
 import os
 import asyncio
-import json
 import time
 from datetime import datetime
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-from openai import AsyncOpenAI
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
+BOT_NAME = "eurusd-tg-bot"
 PAIR = "EUR/USD OTC"
 TIMEFRAME = "30s"
-MIN_PAYOUT = 82
-MIN_AI_CONFIDENCE = 75
+AI_ENABLED = False  # Սկզբում անջատված է՝ հետո միացնելու համար
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-ai_client = AsyncOpenAI(api_key=OPENAI_API_KEY) if OPENAI_API_KEY else None
 
-# Այստեղ ֆոնում կպահվեն կենդանի տվյալները (հաջորդ քայլերում կմիացնենք իրական հոսքը)
-market_state = {
+# 30 վայրկյանանոց տվյալների պահոց (հաջորդ քայլում կլցնենք կենդանի 30s մոմերով ու այլ բոտերի ազդանշաններով)
+state_30s = {
     "live_price": 0.0,
-    "payout": 92,
-    "candles_30s": [],
-    "other_bots_signal": "NEUTRAL",  # "CALL", "PUT" կամ "NEUTRAL"
+    "candles_30s": [],      # [{"open":..., "high":..., "low":..., "close":...}]
+    "other_bots_dir": None,  # "BUY", "SELL" կամ None
     "other_bots_ts": 0.0,
 }
 
 
-def signal_keyboard() -> InlineKeyboardMarkup:
+def main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⚡ ՍՏԱՆԱԼ ԱԶԴԱՆՇԱՆ (EUR/USD OTC • 30s)",
-                    callback_data="instant_signal_30s",
+                    text="⚡ ԱԶԴԱՆՇԱՆ (EUR/USD OTC • 30s)",
+                    callback_data="get_30s_verdict",
                 )
             ]
         ]
     )
 
 
-def get_technical_30s(candles: list[dict], live_price: float) -> str:
-    """30s մոմերի վրա տեխնիկական ստուգում (CALL / PUT / NEUTRAL)."""
+def analyze_30s_tech(candles: list[dict], live_price: float) -> str | None:
+    """30s մոմերի արագ տեխնիկական ստուգում՝ վերադարձնում է 'BUY', 'SELL' կամ None."""
     if len(candles) < 3 or live_price <= 0:
-        return "NEUTRAL"
+        return None
 
     c1 = candles[-3]["close"]
     c2 = candles[-2]["close"]
     c3 = candles[-1]["close"]
 
     if c1 > c2 > c3 and live_price <= c3:
-        return "CALL"
+        return "BUY"
     if c1 < c2 < c3 and live_price >= c3:
-        return "PUT"
-    return "NEUTRAL"
+        return "SELL"
+    return None
 
 
-async def check_ai_30s(
-    tech_sig: str,
-    other_sig: str,
-    live_price: float,
-    candles: list[dict],
-) -> tuple[str, int]:
-    """AI ֆիլտր՝ արագ պատասխանով (առավելագույնը 1.5 վրկ)."""
-    if not ai_client:
-        return tech_sig, 80
+def build_30s_verdict() -> tuple[str, str]:
+    """Միասնական 30s որոշում՝ միայն ԱՌՆԵԼ, ՎԱՃԱՌԵԼ կամ ՉԲԱՑԵԼ."""
+    tech_dir = analyze_30s_tech(state_30s["candles_30s"], state_30s["live_price"])
 
-    prompt = (
-        f"Pair: {PAIR} | Timeframe: {TIMEFRAME} | Price: {live_price}\n"
-        f"Tech: {tech_sig} | Other Bots: {other_sig}\n"
-        f"Recent 30s candles: {json.dumps(candles[-5:])}\n"
-        f"Return ONLY JSON: {{\"verdict\":\"CALL|PUT|SKIP\",\"confidence\":0-100}}"
-    )
-    try:
-        resp = await asyncio.wait_for(
-            ai_client.responses.create(
-                model="gpt-4o-mini",
-                input=prompt,
-            ),
-            timeout=1.5,
-        )
-        raw = resp.output_text.strip().strip("`").replace("json", "", 1).strip()
-        data = json.loads(raw)
-        return data.get("verdict", "SKIP").upper(), int(data.get("confidence", 0))
-    except Exception:
-        return "SKIP", 0
+    is_other_fresh = (time.time() - state_30s["other_bots_ts"]) <= 60
+    other_dir = state_30s["other_bots_dir"] if is_other_fresh else None
 
+    # Եթե 30s տեխնիկականը և մյուս բոտերը հակասում են՝ միանգամից ՉԲԱՑԵԼ
+    if tech_dir and other_dir and tech_dir != other_dir:
+        return "⛔ ՉԲԱՑԵԼ", "30s ինդիկատորն ու այլ բոտերը հակասում են"
 
-async def decide_30s_verdict() -> tuple[str, str]:
-    """Միասնական որոշում՝ միայն ԱՌՆԵԼ, ՎԱՃԱՌԵԼ կամ ՉԲԱՑԵԼ."""
-    payout = market_state["payout"]
-    price = market_state["live_price"]
-    candles = market_state["candles_30s"]
+    final_dir = tech_dir or other_dir
 
-    if payout < MIN_PAYOUT:
-        return "⛔ ՉԲԱՑԵԼ", f"Payout-ը ցածր է ({payout}%)"
+    if final_dir == "BUY":
+        return "🟢 ԱՌՆԵԼ", "30s ազդանշանը հաստատված է (AI-ն անջատված է)"
+    if final_dir == "SELL":
+        return "🔴 ՎԱՃԱՌԵԼ", "30s ազդանշանը հաստատված է (AI-ն անջատված է)"
 
-    if price <= 0 or len(candles) < 3:
-        return "⛔ ՉԲԱՑԵԼ", "30s գրաֆիկի տվյալները դեռ միացված չեն"
-
-    tech_sig = get_technical_30s(candles, price)
-    is_fresh_other = (time.time() - market_state["other_bots_ts"]) <= 60
-    other_sig = market_state["other_bots_signal"] if is_fresh_other else "NEUTRAL"
-
-    # Եթե ոչ ինդիկատորները, ոչ մյուս բոտերը մուտք չեն տալիս -> ՉԲԱՑԵԼ
-    if tech_sig == "NEUTRAL" and other_sig == "NEUTRAL":
-        return "⛔ ՉԲԱՑԵԼ", "Հստակ 30s մուտքի կետ չկա"
-
-    # Եթե հակասում են իրար -> միանգամից ՉԲԱՑԵԼ
-    if tech_sig != "NEUTRAL" and other_sig != "NEUTRAL" and tech_sig != other_sig:
-        return "⛔ ՉԲԱՑԵԼ", "Ազդանշանները հակասում են իրար"
-
-    candidate = tech_sig if tech_sig != "NEUTRAL" else other_sig
-    ai_verdict, confidence = await check_ai_30s(tech_sig, other_sig, price, candles)
-
-    if ai_verdict == candidate and confidence >= MIN_AI_CONFIDENCE:
-        if candidate == "CALL":
-            return "🟢 ԱՌՆԵԼ", f"30s | Վստահություն՝ {confidence}%"
-        if candidate == "PUT":
-            return "🔴 ՎԱՃԱՌԵԼ", f"30s | Վստահություն՝ {confidence}%"
-
-    return "⛔ ՉԲԱՑԵԼ", "Ֆիլտրը չհաստատեց մուտքը"
+    return "⛔ ՉԲԱՑԵԼ", "30s տվյալները դեռ ակտիվ չեն կամ հստակ մուտք չկա"
 
 
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
+    ai_status = "ՄԻԱՑՎԱԾ" if AI_ENABLED else "ԱՆՋԱՏՎԱԾ"
     await message.answer(
-        f"🎯 **{PAIR} — {TIMEFRAME} Բոտ**\n"
-        f"Սեղմեք կոճակը՝ ակնթարթային որոշում ստանալու համար։",
-        reply_markup=signal_keyboard(),
+        f"✅ **{BOT_NAME}**\n"
+        f"Զույգ՝ **{PAIR}** | Timeframe՝ **{TIMEFRAME}**\n"
+        f"AI ֆիլտր՝ **{ai_status}**",
+        reply_markup=main_keyboard(),
         parse_mode="Markdown",
     )
 
 
-@dp.callback_query(F.data == "instant_signal_30s")
-async def on_instant_signal(callback: types.CallbackQuery):
+@dp.callback_query(F.data == "get_30s_verdict")
+async def on_get_30s_verdict(callback: types.CallbackQuery):
     await callback.answer()
     t0 = time.perf_counter()
 
-    verdict, reason = await decide_30s_verdict()
+    verdict, note = build_30s_verdict()
 
-    ms = int((time.perf_counter() - t0) * 1000)
-    now_str = datetime.now().strftime("%H:%M:%S")
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    now_time = datetime.now().strftime("%H:%M:%S")
 
     await callback.message.answer(
-        f"⏱ `{now_str}` ({ms} մվ) | **{PAIR} ({TIMEFRAME})**\n\n"
+        f"🕒 `{now_time}` ({elapsed_ms} մվ) | **{PAIR} • {TIMEFRAME}**\n\n"
         f"**{verdict}**\n"
-        f"Պատճառ՝ {reason}",
-        reply_markup=signal_keyboard(),
+        f"Նշում՝ {note}",
+        reply_markup=main_keyboard(),
         parse_mode="Markdown",
     )
 
 
 async def main():
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing!")
     await dp.start_polling(bot)
 
 
