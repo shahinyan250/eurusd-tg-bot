@@ -1,5 +1,4 @@
 pyTelegramBotAPI
-yfinance
-pandas
+tradingview-ta
 flask
 requests
