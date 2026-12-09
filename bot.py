@@ -1,7 +1,7 @@
 import os
-import time
 import threading
 import telebot
+from telebot import types
 import yfinance as yf
 import pandas as pd
 from flask import Flask
@@ -16,15 +16,18 @@ PAIRS = {
     "USD/JPY": {"symbol": "USDJPY=X", "digits": 3},
 }
 
-subscribers = set()
-last_alerts = {pair: {"candle_time": None, "decision": None} for pair in PAIRS}
-
 @app.route("/")
 def home():
-    return "Forex Signal Bot (EUR/USD, GBP/USD, USD/JPY) is running!"
+    return "Forex Signal Bot is running!"
 
-def analyze_pair(pair_name, symbol, digits):
-    df = yf.download(symbol, period="2d", interval="5m", progress=False)
+def get_keyboard():
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row("📊 1m Ազդանշան", "📊 5m Ազդանշան")
+    return kb
+
+def analyze_pair(pair_name, symbol, digits, interval="1m"):
+    period = "1d" if interval == "1m" else "2d"
+    df = yf.download(symbol, period=period, interval=interval, progress=False)
     if df.empty or len(df) < 30:
         return None
     if isinstance(df.columns, pd.MultiIndex):
@@ -51,77 +54,53 @@ def analyze_pair(pair_name, symbol, digits):
     v_rsi = float(rsi.iloc[-1])
     v_macd = float(macd.iloc[-1])
     v_sig = float(signal_line.iloc[-1])
-    candle_time = str(df.index[-1])
 
     if v_ema9 > v_ema21 and v_macd > v_sig and 45 <= v_rsi <= 68:
-        decision = "BUY"
         label = "🟢 BUY (ՎԵՐԵՎ)"
     elif v_ema9 < v_ema21 and v_macd < v_sig and 32 <= v_rsi <= 55:
-        decision = "SELL"
         label = "🔴 SELL (ՆԵՐՔԵՎ)"
     else:
-        decision = "NO TRADE"
         label = "⚪ NO TRADE (ՍՊԱՍԵԼ)"
 
-    text = (
-        f"📊 {pair_name} (5m)\n"
+    return (
+        f"📊 {pair_name} ({interval})\n"
         f"Գին․ {price:.{digits}f}\n"
         f"EMA 9 / 21․ {v_ema9:.{digits}f} / {v_ema21:.{digits}f}\n"
         f"RSI (14)․ {v_rsi:.2f}\n"
         f"MACD / Signal․ {v_macd:.6f} / {v_sig:.6f}\n"
         f"Արդյունք․ {label}"
     )
-    return decision, candle_time, text
+
+def send_all_signals(chat_id, interval="1m"):
+    results = []
+    for pair_name, info in PAIRS.items():
+        text = analyze_pair(pair_name, info["symbol"], info["digits"], interval=interval)
+        if text:
+            results.append(text)
+    if results:
+        bot.send_message(chat_id, "\n\n──────────────\n\n".join(results), reply_markup=get_keyboard())
+    else:
+        bot.send_message(chat_id, "Տվյալները հնարավոր չեղավ ստանալ։", reply_markup=get_keyboard())
 
 @bot.message_handler(commands=["start"])
 def handle_start(message):
-    subscribers.add(message.chat.id)
-    bot.reply_to(
-        message,
-        "✅ Բոտը միացված է (EUR/USD, GBP/USD, USD/JPY — 5m)։\n"
-        "• Բոլորը ստուգելու համար գրիր՝ /signal\n"
-        "• Ավտոմատ ազդանշանները կանգնեցնելու համար՝ /stop"
+    bot.send_message(
+        message.chat.id,
+        "✅ Բոտը պատրաստ է (EUR/USD, GBP/USD, USD/JPY)։\nԸնտրիր ներքևի կոճակներից մեկը՝",
+        reply_markup=get_keyboard()
     )
-
-@bot.message_handler(commands=["stop"])
-def handle_stop(message):
-    subscribers.discard(message.chat.id)
-    bot.reply_to(message, "⏹ Ավտոմատ ազդանշանները կանգնեցված են։")
 
 @bot.message_handler(commands=["signal"])
 def handle_signal(message):
-    results = []
-    for pair_name, info in PAIRS.items():
-        res = analyze_pair(pair_name, info["symbol"], info["digits"])
-        if res:
-            _, _, text = res
-            results.append(text)
-    if results:
-        bot.reply_to(message, "\n\n──────────────\n\n".join(results))
-    else:
-        bot.reply_to(message, "Տվյալները հնարավոր չեղավ ստանալ։")
+    send_all_signals(message.chat.id, interval="1m")
 
-def auto_signal_loop():
-    while True:
-        try:
-            if subscribers:
-                for pair_name, info in PAIRS.items():
-                    res = analyze_pair(pair_name, info["symbol"], info["digits"])
-                    if res:
-                        decision, candle_time, text = res
-                        prev = last_alerts[pair_name]
-                        if decision in ("BUY", "SELL") and (
-                            prev["candle_time"] != candle_time or prev["decision"] != decision
-                        ):
-                            last_alerts[pair_name] = {"candle_time": candle_time, "decision": decision}
-                            for chat_id in list(subscribers):
-                                try:
-                                    bot.send_message(chat_id, f"🚨 ԱՎՏՈՄԱՏ ԱԶԴԱՆՇԱՆ\n\n{text}")
-                                except Exception:
-                                    pass
-        except Exception:
-            pass
-        time.sleep(60)
+@bot.message_handler(func=lambda m: m.text == "📊 1m Ազդանշան")
+def handle_1m(message):
+    send_all_signals(message.chat.id, interval="1m")
+
+@bot.message_handler(func=lambda m: m.text == "📊 5m Ազդանշան")
+def handle_5m(message):
+    send_all_signals(message.chat.id, interval="5m")
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
@@ -129,5 +108,4 @@ def run_web():
 
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
-    threading.Thread(target=auto_signal_loop, daemon=True).start()
     bot.infinity_polling(timeout=60, long_polling_timeout=60)
