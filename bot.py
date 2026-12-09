@@ -1,11 +1,12 @@
 import os
 import re
 import threading
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import requests
 import telebot
 from telebot import types
-import yfinance as yf
-import pandas as pd
+from tradingview_ta import TA_Handler, Interval
 from flask import Flask
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
@@ -15,18 +16,24 @@ bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
 PAIRS = {
-    "EUR/USD": {"btn": "🇪🇺🇺🇸 EUR/USD", "symbol": "EURUSD=X", "digits": 5},
-    "GBP/USD": {"btn": "🇬🇧🇺🇸 GBP/USD", "symbol": "GBPUSD=X", "digits": 5},
-    "USD/JPY": {"btn": "🇺🇸🇯🇵 USD/JPY", "symbol": "USDJPY=X", "digits": 3},
-    "AUD/USD": {"btn": "🇦🇺🇺🇸 AUD/USD", "symbol": "AUDUSD=X", "digits": 5},
-    "USD/CAD": {"btn": "🇺🇸🇨🇦 USD/CAD", "symbol": "USDCAD=X", "digits": 5},
-    "EUR/JPY": {"btn": "🇪🇺🇯🇵 EUR/JPY", "symbol": "EURJPY=X", "digits": 3},
+    "EUR/USD": {"btn": "🇪🇺🇺🇸 EUR/USD", "symbol": "EURUSD", "digits": 5},
+    "GBP/USD": {"btn": "🇬🇧🇺🇸 GBP/USD", "symbol": "GBPUSD", "digits": 5},
+    "USD/JPY": {"btn": "🇺🇸🇯🇵 USD/JPY", "symbol": "USDJPY", "digits": 3},
+    "AUD/USD": {"btn": "🇦🇺🇺🇸 AUD/USD", "symbol": "AUDUSD", "digits": 5},
+    "USD/CAD": {"btn": "🇺🇸🇨🇦 USD/CAD", "symbol": "USDCAD", "digits": 5},
+    "EUR/JPY": {"btn": "🇪🇺🇯🇵 EUR/JPY", "symbol": "EURJPY", "digits": 3},
 }
 BTN_MAP = {info["btn"]: pair for pair, info in PAIRS.items()}
 
+IV_MAP = {
+    "1m": Interval.INTERVAL_1_MINUTE,
+    "5m": Interval.INTERVAL_5_MINUTES,
+    "15m": Interval.INTERVAL_15_MINUTES,
+}
+
 @app.route("/")
 def home():
-    return "PRO AI + Channel Compare Forex Bot is running!"
+    return "PRO TradingView + AI Forex Bot is running!"
 
 def get_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
@@ -37,43 +44,34 @@ def get_keyboard():
 
 def fetch_indicators(symbol, interval="1m"):
     try:
-        period_map = {"1m": "1d", "5m": "2d", "15m": "5d"}
-        df = yf.download(symbol, period=period_map[interval], interval=interval, progress=False)
-        if df.empty or len(df) < 30:
+        handler = TA_Handler(
+            symbol=symbol,
+            screener="forex",
+            exchange="FX_IDC",
+            interval=IV_MAP[interval],
+        )
+        analysis = handler.get_analysis()
+        ind = analysis.indicators
+
+        price = ind.get("close")
+        ema10 = ind.get("EMA10")
+        ema20 = ind.get("EMA20")
+        rsi = ind.get("RSI")
+        macd = ind.get("MACD.macd")
+        sig = ind.get("MACD.signal")
+
+        if None in (price, ema10, ema20, rsi, macd, sig):
             return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
 
-        close = df["Close"]
-        ema9 = close.ewm(span=9, adjust=False).mean()
-        ema21 = close.ewm(span=21, adjust=False).mean()
-
-        delta = close.diff()
-        gain = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-        loss = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean().replace(0, 1e-10)
-        rs = gain / loss
-        rsi = 100 - (100 / (1 + rs))
-
-        ema12 = close.ewm(span=12, adjust=False).mean()
-        ema26 = close.ewm(span=26, adjust=False).mean()
-        macd = ema12 - ema26
-        signal_line = macd.ewm(span=9, adjust=False).mean()
-
-        try:
-            ts = df.index[-1]
-            if ts.tzinfo is None:
-                ts = ts.tz_localize("UTC")
-            time_str = ts.tz_convert("Asia/Yerevan").strftime("%H:%M")
-        except Exception:
-            time_str = "--:--"
-
+        time_str = datetime.now(ZoneInfo("Asia/Yerevan")).strftime("%H:%M:%S")
         return {
-            "price": float(close.iloc[-1]),
-            "ema9": float(ema9.iloc[-1]),
-            "ema21": float(ema21.iloc[-1]),
-            "rsi": float(rsi.iloc[-1]),
-            "macd": float(macd.iloc[-1]),
-            "sig": float(signal_line.iloc[-1]),
+            "price": float(price),
+            "ema10": float(ema10),
+            "ema20": float(ema20),
+            "rsi": float(rsi),
+            "macd": float(macd),
+            "sig": float(sig),
+            "tv_rec": analysis.summary.get("RECOMMENDATION", "NEUTRAL"),
             "time": time_str,
         }
     except Exception:
@@ -83,11 +81,11 @@ def strict_decision(r_main, r_higher, tf_name):
     if not r_main or not r_higher:
         return "NO_TRADE", "⛔ ՉԲԱՑԵԼ (Տվյալը թերի է)"
 
-    up_high = r_higher["ema9"] > r_higher["ema21"]
-    down_high = r_higher["ema9"] < r_higher["ema21"]
+    up_high = r_higher["ema10"] > r_higher["ema20"]
+    down_high = r_higher["ema10"] < r_higher["ema20"]
 
-    up_main = r_main["price"] > r_main["ema9"] and r_main["ema9"] > r_main["ema21"] and r_main["macd"] > r_main["sig"]
-    down_main = r_main["price"] < r_main["ema9"] and r_main["ema9"] < r_main["ema21"] and r_main["macd"] < r_main["sig"]
+    up_main = r_main["price"] > r_main["ema10"] and r_main["ema10"] > r_main["ema20"] and r_main["macd"] > r_main["sig"]
+    down_main = r_main["price"] < r_main["ema10"] and r_main["ema10"] < r_main["ema20"] and r_main["macd"] < r_main["sig"]
 
     if up_high and up_main and 52 <= r_main["rsi"] <= 66:
         return "BUY", f"🟢 ԱՐԺԵ ԲԱՑԵԼ՝ BUY ({tf_name})"
@@ -112,8 +110,8 @@ def ask_gemini_ai(pair_name, r1, r5, v1, v5, external_signal=None):
     prompt = (
         f"Դու խիստ և զգույշ ֆորեքս թրեյդեր վերլուծաբան ես։ Պատասխանիր հայերեն՝ առավելագույնը 3 կարճ տողով։\n"
         f"Զույգ․ {pair_name}\n"
-        f"M1 տվյալներ․ Գին={r1['price']}, EMA9={r1['ema9']:.5f}, EMA21={r1['ema21']:.5f}, RSI={r1['rsi']:.1f}, MACD={r1['macd']:.6f}, Signal={r1['sig']:.6f}, Վճիռ={v1}\n"
-        f"M5 տվյալներ․ EMA9={r5['ema9']:.5f}, EMA21={r5['ema21']:.5f}, RSI={r5['rsi']:.1f}, Վճիռ={v5}"
+        f"M1 (TradingView)․ Գին={r1['price']}, EMA10={r1['ema10']:.5f}, EMA20={r1['ema20']:.5f}, RSI={r1['rsi']:.1f}, MACD={r1['macd']:.6f}, Signal={r1['sig']:.6f}, TV={r1['tv_rec']}, Վճիռ={v1}\n"
+        f"M5 (TradingView)․ EMA10={r5['ema10']:.5f}, EMA20={r5['ema20']:.5f}, RSI={r5['rsi']:.1f}, TV={r5['tv_rec']}, Վճիռ={v5}"
         f"{ext_text}\n"
         f"Ասա՝ արդյոք խորհուրդ ես տալիս հենց հիմա մտնել գործարքի մեջ (BUY/SELL/ՍՊԱՍԵԼ), ինչու, և նշիր գլխավոր ռիսկը։"
     )
@@ -157,7 +155,7 @@ def parse_external_signal(text):
 def handle_start(message):
     bot.send_message(
         message.chat.id,
-        "✅ 3-ը 1-ում PRO բոտը պատրաստ է (Ինդիկատորներ + Ալիքների համեմատություն + Gemini AI)։\n\n"
+        "✅ 3-ը 1-ում PRO բոտը պատրաստ է (TradingView + Ալիքների համեմատություն + Gemini AI)։\n\n"
         "• Սեղմիր զույգի վրա՝ ստանալու M1/M5 + AI վերլուծություն\n"
         "• Կամ ուղղակի Forward արա ուրիշ ալիքի ազդանշանը այստեղ՝ համեմատելու համար։",
         reply_markup=get_keyboard()
@@ -183,14 +181,14 @@ def handle_single_pair(message):
     msg = (
         f"{info['btn']} | 🕒 {r1['time']}\n"
         f"Գին․ {r1['price']:.{digits}f}\n\n"
-        f"⚡ M1 (1 րոպե) | RSI․ {r1['rsi']:.1f}\n{v1}\n\n"
-        f"📈 M5 (5 րոպե) | RSI․ {r5['rsi']:.1f}\n{v5}\n\n"
+        f"⚡ M1 (1 րոպե) | RSI․ {r1['rsi']:.1f} | TV․ {r1['tv_rec']}\n{v1}\n\n"
+        f"📈 M5 (5 րոպե) | RSI․ {r5['rsi']:.1f} | TV․ {r5['tv_rec']}\n{v5}\n\n"
         f"🤖 AI վերլուծություն․\n{ai_text}"
     )
     bot.send_message(message.chat.id, msg, reply_markup=get_keyboard())
 
 def scan_all(chat_id, tf="1m"):
-    bot.send_message(chat_id, f"⏳ Ստուգում եմ 6 զույգերը ({tf.upper()}) խիստ ֆիլտրով...")
+    bot.send_message(chat_id, f"⏳ Ստուգում եմ 6 զույգերը ({tf.upper()}) TradingView-ով...")
     higher_tf = "5m" if tf == "1m" else "15m"
     label_tf = "M1 • 1 րոպե" if tf == "1m" else "M5 • 5 րոպե"
     found = []
@@ -203,7 +201,7 @@ def scan_all(chat_id, tf="1m"):
             digits = info["digits"]
             found.append(
                 f"{info['btn']} | 🕒 {r_main['time']}\n"
-                f"Գին․ {r_main['price']:.{digits}f} | RSI․ {r_main['rsi']:.1f}\n"
+                f"Գին․ {r_main['price']:.{digits}f} | RSI․ {r_main['rsi']:.1f} | TV․ {r_main['tv_rec']}\n"
                 f"{verdict}"
             )
 
