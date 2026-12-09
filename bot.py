@@ -1,5 +1,8 @@
-import os
+
+        import os
+import re
 import threading
+import requests
 import telebot
 from telebot import types
 import yfinance as yf
@@ -7,6 +10,8 @@ import pandas as pd
 from flask import Flask
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
 bot = telebot.TeleBot(BOT_TOKEN)
 app = Flask(__name__)
 
@@ -22,7 +27,7 @@ BTN_MAP = {info["btn"]: pair for pair, info in PAIRS.items()}
 
 @app.route("/")
 def home():
-    return "Strict Forex Signal Bot (M1 + M5) is running!"
+    return "PRO AI + Channel Compare Forex Bot is running!"
 
 def get_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
@@ -100,11 +105,59 @@ def strict_decision(r_main, r_higher, tf_name):
         reason = "ինդիկատորները դեռ չեն համընկնում"
     return "NO_TRADE", f"⛔ ՉԲԱՑԵԼ — {reason}"
 
+def ask_gemini_ai(pair_name, r1, r5, v1, v5, external_signal=None):
+    if not GEMINI_API_KEY:
+        return "⚠️ AI-ն միացված չէ (GEMINI_API_KEY չկա Render-ում)։"
+
+    ext_text = f"\nԱրտաքին ալիքի ազդանշանը․ {external_signal}" if external_signal else ""
+    prompt = (
+        f"Դու խիստ և զգույշ ֆորեքս թրեյդեր վերլուծաբան ես։ Պատասխանիր հայերեն՝ առավելագույնը 3 կարճ տողով։\n"
+        f"Զույգ․ {pair_name}\n"
+        f"M1 տվյալներ․ Գին={r1['price']}, EMA9={r1['ema9']:.5f}, EMA21={r1['ema21']:.5f}, RSI={r1['rsi']:.1f}, MACD={r1['macd']:.6f}, Signal={r1['sig']:.6f}, Վճիռ={v1}\n"
+        f"M5 տվյալներ․ EMA9={r5['ema9']:.5f}, EMA21={r5['ema21']:.5f}, RSI={r5['rsi']:.1f}, Վճիռ={v5}"
+        f"{ext_text}\n"
+        f"Ասա՝ արդյոք խորհուրդ ես տալիս հենց հիմա մտնել գործարքի մեջ (BUY/SELL/ՍՊԱՍԵԼ), ինչու, և նշիր գլխավոր ռիսկը։"
+    )
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        resp = requests.post(
+            url,
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=12,
+        )
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        return "⚠️ AI վերլուծությունը ժամանակավորապես անհասանելի է։"
+
+def parse_external_signal(text):
+    clean = re.sub(r"[^A-Z0-9]", "", text.upper())
+    found_pair = None
+    for pair in PAIRS:
+        if pair.replace("/", "") in clean:
+            found_pair = pair
+            break
+
+    up_words = ["BUY", "CALL", "UP", "LONG", "ՎԵՐԵՎ", "⬆️", "📈", "🟢"]
+    down_words = ["SELL", "PUT", "DOWN", "SHORT", "ՆԵՐՔԵՎ", "⬇️", "📉", "🔴"]
+
+    upper_text = text.upper()
+    direction = None
+    if any(w in upper_text for w in up_words):
+        direction = "BUY"
+    elif any(w in upper_text for w in down_words):
+        direction = "SELL"
+
+    tf = "5m" if any(k in upper_text for k in ["5M", "M5", "5 MIN", "5 ՐՈՊԵ"]) else "1m"
+    return found_pair, direction, tf
+
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     bot.send_message(
         message.chat.id,
-        "✅ Խիստ M1 + M5 բոտը պատրաստ է։ Ընտրիր զույգը կամ ստուգիր բոլորը՝",
+        "✅ 3-ը 1-ում PRO բոտը պատրաստ է (Ինդիկատորներ + Ալիքների համեմատություն + Gemini AI)։\n\n"
+        "• Սեղմիր զույգի վրա՝ ստանալու M1/M5 + AI վերլուծություն\n"
+        "• Կամ ուղղակի Forward արա ուրիշ ալիքի ազդանշանը այստեղ՝ համեմատելու համար։",
         reply_markup=get_keyboard()
     )
 
@@ -122,13 +175,15 @@ def handle_single_pair(message):
 
     _, v1 = strict_decision(r1, r5, "M1 • 1 րոպե")
     _, v5 = strict_decision(r5, r15, "M5 • 5 րոպե")
+    ai_text = ask_gemini_ai(pair_name, r1, r5, v1, v5)
     digits = info["digits"]
 
     msg = (
         f"{info['btn']} | 🕒 {r1['time']}\n"
         f"Գին․ {r1['price']:.{digits}f}\n\n"
         f"⚡ M1 (1 րոպե) | RSI․ {r1['rsi']:.1f}\n{v1}\n\n"
-        f"📈 M5 (5 րոպե) | RSI․ {r5['rsi']:.1f}\n{v5}"
+        f"📈 M5 (5 րոպե) | RSI․ {r5['rsi']:.1f}\n{v5}\n\n"
+        f"🤖 AI վերլուծություն․\n{ai_text}"
     )
     bot.send_message(message.chat.id, msg, reply_markup=get_keyboard())
 
@@ -168,6 +223,54 @@ def handle_scan_m1(message):
 def handle_scan_m5(message):
     scan_all(message.chat.id, tf="5m")
 
+@bot.message_handler(func=lambda m: True)
+def handle_forwarded_signal(message):
+    if not message.text:
+        return
+    pair_name, direction, tf = parse_external_signal(message.text)
+    if not pair_name:
+        bot.send_message(
+            message.chat.id,
+            "📩 Ալիքի ազդանշանը ստուգելու համար Forward արա հաղորդագրությունը, որի մեջ նշված է զույգը (օրինակ՝ EUR/USD BUY 1m)։",
+            reply_markup=get_keyboard()
+        )
+        return
+
+    info = PAIRS[pair_name]
+    r1 = fetch_indicators(info["symbol"], interval="1m")
+    r5 = fetch_indicators(info["symbol"], interval="5m")
+    r15 = fetch_indicators(info["symbol"], interval="15m")
+
+    if not r1 or not r5:
+        bot.send_message(message.chat.id, "Տվյալները հնարավոր չեղավ ստանալ։", reply_markup=get_keyboard())
+        return
+
+    s1, v1 = strict_decision(r1, r5, "M1 • 1 րոպե")
+    s5, v5 = strict_decision(r5, r15, "M5 • 5 րոպե")
+
+    our_signal = s1 if tf == "1m" else s5
+    if direction and our_signal == direction:
+        match_text = "✅ ՀԱՄԸՆԿՆՈՒՄ Է մեր խիստ ֆիլտրի հետ"
+    elif direction and our_signal == "NO_TRADE":
+        match_text = "⚠️ ԶԳՈՒՅՇ․ մեր ֆիլտրը հիմա մուտք չի հաստատում"
+    elif direction:
+        match_text = "❌ ՀԱԿԱՍՈՒՄ Է․ մեր ֆիլտրը հակառակ ուղղություն է տեսնում"
+    else:
+        match_text = "ℹ️ Ուղղությունը հստակ չէր ազդանշանում"
+
+    ext_summary = f"{pair_name} {direction or '?'} ({tf})"
+    ai_text = ask_gemini_ai(pair_name, r1, r5, v1, v5, external_signal=ext_summary)
+
+    msg = (
+        f"🔎 ԱԼԻՔԻ ԱԶԴԱՆՇԱՆԻ ՍՏՈՒԳՈՒՄ\n"
+        f"Արտաքին ազդանշան․ {ext_summary}\n"
+        f"Համեմատություն․ {match_text}\n\n"
+        f"⚡ Մեր M1․ {v1}\n"
+        f"📈 Մեր M5․ {v5}\n\n"
+        f"🤖 AI վերլուծություն․\n{ai_text}"
+    )
+    bot.send_message(message.chat.id, msg, reply_markup=get_keyboard())
+
 def run_web():
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
@@ -175,3 +278,4 @@ def run_web():
 if __name__ == "__main__":
     threading.Thread(target=run_web, daemon=True).start()
     bot.infinity_polling(timeout=60, long_polling_timeout=60)
+        
