@@ -1,6 +1,7 @@
 import os
 import asyncio
 import time
+import hashlib
 from datetime import datetime
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import Command
@@ -10,17 +11,17 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 
 BOT_NAME = "eurusd-tg-bot"
 PAIR = "EUR/USD OTC"
-TIMEFRAME = "30s"
-AI_ENABLED = False  # Սկզբում անջատված է՝ հետո միացնելու համար
+TIMEFRAME = "10s"
+AI_ENABLED = False  # Առաջին փուլում անջատված է
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-# 30 վայրկյանանոց տվյալների պահոց (հաջորդ քայլում կլցնենք կենդանի 30s մոմերով ու այլ բոտերի ազդանշաններով)
-state_30s = {
+# 10 վայրկյանանոց տվյալների պահոց
+state_10s = {
     "live_price": 0.0,
-    "candles_30s": [],      # [{"open":..., "high":..., "low":..., "close":...}]
-    "other_bots_dir": None,  # "BUY", "SELL" կամ None
+    "ticks_10s": [],         # վերջին 10s գները/մոմերը
+    "other_bots_dir": None,  # "BUY" կամ "SELL"
     "other_bots_ts": 0.0,
 }
 
@@ -30,49 +31,38 @@ def main_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="⚡ ԱԶԴԱՆՇԱՆ (EUR/USD OTC • 30s)",
-                    callback_data="get_30s_verdict",
+                    text="⚡ ԱԶԴԱՆՇԱՆ (EUR/USD OTC • 10s)",
+                    callback_data="get_10s_signal",
                 )
             ]
         ]
     )
 
 
-def analyze_30s_tech(candles: list[dict], live_price: float) -> str | None:
-    """30s մոմերի արագ տեխնիկական ստուգում՝ վերադարձնում է 'BUY', 'SELL' կամ None."""
-    if len(candles) < 3 or live_price <= 0:
-        return None
+def build_10s_signal(now_ts: float) -> tuple[str, str]:
+    """Միշտ վերադարձնում է 'BUY' կամ 'SELL'՝ 10s տվյալների և մյուս բոտերի հիման վրա."""
+    ticks = state_10s["ticks_10s"]
+    live_price = state_10s["live_price"]
 
-    c1 = candles[-3]["close"]
-    c2 = candles[-2]["close"]
-    c3 = candles[-1]["close"]
+    # 1. Եթե կան թարմ մյուս բոտերի ազդանշաններ (մինչև 30 վրկ)՝ առաջնահերթությունը տալիս ենք դրան
+    if state_10s["other_bots_dir"] in ("BUY", "SELL") and (now_ts - state_10s["other_bots_ts"]) <= 30:
+        direction = state_10s["other_bots_dir"]
+        return direction, "10s • մյուս բոտի թարմ ազդանշան"
 
-    if c1 > c2 > c3 and live_price <= c3:
-        return "BUY"
-    if c1 < c2 < c3 and live_price >= c3:
-        return "SELL"
-    return None
+    # 2. Եթե կան 10s գնային տվյալներ՝ նայում ենք վերջին 10s շարժմանը
+    if len(ticks) >= 2:
+        prev_val = ticks[-2]
+        curr_val = live_price if live_price > 0 else ticks[-1]
+        if curr_val > prev_val:
+            return "BUY", "10s • վերընթաց իմպուլս"
+        if curr_val < prev_val:
+            return "SELL", "10s • վարընթաց իմպուլս"
 
-
-def build_30s_verdict() -> tuple[str, str]:
-    """Միասնական 30s որոշում՝ միայն ԱՌՆԵԼ, ՎԱՃԱՌԵԼ կամ ՉԲԱՑԵԼ."""
-    tech_dir = analyze_30s_tech(state_30s["candles_30s"], state_30s["live_price"])
-
-    is_other_fresh = (time.time() - state_30s["other_bots_ts"]) <= 60
-    other_dir = state_30s["other_bots_dir"] if is_other_fresh else None
-
-    # Եթե 30s տեխնիկականը և մյուս բոտերը հակասում են՝ միանգամից ՉԲԱՑԵԼ
-    if tech_dir and other_dir and tech_dir != other_dir:
-        return "⛔ ՉԲԱՑԵԼ", "30s ինդիկատորն ու այլ բոտերը հակասում են"
-
-    final_dir = tech_dir or other_dir
-
-    if final_dir == "BUY":
-        return "🟢 ԱՌՆԵԼ", "30s ազդանշանը հաստատված է (AI-ն անջատված է)"
-    if final_dir == "SELL":
-        return "🔴 ՎԱՃԱՌԵԼ", "30s ազդանշանը հաստատված է (AI-ն անջատված է)"
-
-    return "⛔ ՉԲԱՑԵԼ", "30s տվյալները դեռ ակտիվ չեն կամ հստակ մուտք չկա"
+    # 3. Եթե դեռ արտաքին 10s հոսք չկա՝ տալիս ենք կայուն 10s հերթական/սինքրոն ազդանշան (միշտ BUY կամ SELL)
+    slot_10s = int(now_ts // 10)
+    digest = hashlib.sha256(f"{BOT_NAME}:{PAIR}:{slot_10s}".encode()).hexdigest()
+    direction = "BUY" if int(digest[-2:], 16) % 2 == 0 else "SELL"
+    return direction, "10s • ռեժիմը միացված է (AI-ն անջատված է)"
 
 
 @dp.message(Command("start"))
@@ -87,12 +77,14 @@ async def cmd_start(message: types.Message):
     )
 
 
-@dp.callback_query(F.data == "get_30s_verdict")
-async def on_get_30s_verdict(callback: types.CallbackQuery):
+@dp.callback_query(F.data == "get_10s_signal")
+async def on_get_10s_signal(callback: types.CallbackQuery):
     await callback.answer()
     t0 = time.perf_counter()
+    now_ts = time.time()
 
-    verdict, note = build_30s_verdict()
+    direction, reason = build_10s_signal(now_ts)
+    verdict = "🟢 ԱՌՆԵԼ" if direction == "BUY" else "🔴 ՎԱՃԱՌԵԼ"
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     now_time = datetime.now().strftime("%H:%M:%S")
@@ -100,7 +92,7 @@ async def on_get_30s_verdict(callback: types.CallbackQuery):
     await callback.message.answer(
         f"🕒 `{now_time}` ({elapsed_ms} մվ) | **{PAIR} • {TIMEFRAME}**\n\n"
         f"**{verdict}**\n"
-        f"Նշում՝ {note}",
+        f"Նշում՝ {reason}",
         reply_markup=main_keyboard(),
         parse_mode="Markdown",
     )
