@@ -22,19 +22,19 @@ BTN_MAP = {info["btn"]: pair for pair, info in PAIRS.items()}
 
 @app.route("/")
 def home():
-    return "Strict Forex Signal Bot is running!"
+    return "Strict Forex Signal Bot (M1 + M5) is running!"
 
 def get_keyboard():
     kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
     kb.row("🇪🇺🇺🇸 EUR/USD", "🇬🇧🇺🇸 GBP/USD", "🇺🇸🇯🇵 USD/JPY")
     kb.row("🇦🇺🇺🇸 AUD/USD", "🇺🇸🇨🇦 USD/CAD", "🇪🇺🇯🇵 EUR/JPY")
-    kb.row("🔍 Որտեղ կա մուտք (Ստուգել 6-ը)")
+    kb.row("🔍 Ստուգել M1 (6 զույգ)", "🔍 Ստուգել M5 (6 զույգ)")
     return kb
 
 def fetch_indicators(symbol, interval="1m"):
     try:
-        period = "1d" if interval == "1m" else "2d"
-        df = yf.download(symbol, period=period, interval=interval, progress=False)
+        period_map = {"1m": "1d", "5m": "2d", "15m": "5d"}
+        df = yf.download(symbol, period=period_map[interval], interval=interval, progress=False)
         if df.empty or len(df) < 30:
             return None
         if isinstance(df.columns, pd.MultiIndex):
@@ -75,36 +75,36 @@ def fetch_indicators(symbol, interval="1m"):
     except Exception:
         return None
 
-def strict_decision(r1, r5):
-    if not r1 or not r5:
+def strict_decision(r_main, r_higher, tf_name):
+    if not r_main or not r_higher:
         return "NO_TRADE", "⛔ ՉԲԱՑԵԼ (Տվյալը թերի է)"
 
-    up_5m = r5["ema9"] > r5["ema21"]
-    down_5m = r5["ema9"] < r5["ema21"]
+    up_high = r_higher["ema9"] > r_higher["ema21"]
+    down_high = r_higher["ema9"] < r_higher["ema21"]
 
-    up_1m = r1["price"] > r1["ema9"] and r1["ema9"] > r1["ema21"] and r1["macd"] > r1["sig"]
-    down_1m = r1["price"] < r1["ema9"] and r1["ema9"] < r1["ema21"] and r1["macd"] < r1["sig"]
+    up_main = r_main["price"] > r_main["ema9"] and r_main["ema9"] > r_main["ema21"] and r_main["macd"] > r_main["sig"]
+    down_main = r_main["price"] < r_main["ema9"] and r_main["ema9"] < r_main["ema21"] and r_main["macd"] < r_main["sig"]
 
-    if up_5m and up_1m and 52 <= r1["rsi"] <= 66:
-        return "BUY", "🟢 ԱՐԺԵ ԲԱՑԵԼ՝ BUY (ՎԵՐԵՎ • 1 րոպե)"
-    if down_5m and down_1m and 34 <= r1["rsi"] <= 48:
-        return "SELL", "🔴 ԱՐԺԵ ԲԱՑԵԼ՝ SELL (ՆԵՐՔԵՎ • 1 րոպե)"
+    if up_high and up_main and 52 <= r_main["rsi"] <= 66:
+        return "BUY", f"🟢 ԱՐԺԵ ԲԱՑԵԼ՝ BUY ({tf_name})"
+    if down_high and down_main and 34 <= r_main["rsi"] <= 48:
+        return "SELL", f"🔴 ԱՐԺԵ ԲԱՑԵԼ՝ SELL ({tf_name})"
 
-    if r1["rsi"] >= 66:
+    if r_main["rsi"] >= 66:
         reason = "RSI-ը բարձր է (գերգնված)"
-    elif r1["rsi"] <= 34:
+    elif r_main["rsi"] <= 34:
         reason = "RSI-ը ցածր է (գերվաճառված)"
-    elif (up_1m and down_5m) or (down_1m and up_5m):
-        reason = "1m-ն ու 5m-ը հակասում են իրար"
+    elif (up_main and down_high) or (down_main and up_high):
+        reason = "փոքր և մեծ թրենդները հակասում են"
     else:
         reason = "ինդիկատորները դեռ չեն համընկնում"
-    return "NO_TRADE", f"⛔ ՉԲԱՑԵԼ (ՍՊԱՍԵԼ) — {reason}"
+    return "NO_TRADE", f"⛔ ՉԲԱՑԵԼ — {reason}"
 
 @bot.message_handler(commands=["start"])
 def handle_start(message):
     bot.send_message(
         message.chat.id,
-        "✅ Խիստ 1m ֆիլտրով բոտը պատրաստ է։ Ընտրիր զույգը կամ ստուգիր բոլորը՝",
+        "✅ Խիստ M1 + M5 բոտը պատրաստ է։ Ընտրիր զույգը կամ ստուգիր բոլորը՝",
         reply_markup=get_keyboard()
     )
 
@@ -114,49 +114,59 @@ def handle_single_pair(message):
     info = PAIRS[pair_name]
     r1 = fetch_indicators(info["symbol"], interval="1m")
     r5 = fetch_indicators(info["symbol"], interval="5m")
-    signal_type, verdict = strict_decision(r1, r5)
+    r15 = fetch_indicators(info["symbol"], interval="15m")
 
-    if not r1:
+    if not r1 or not r5:
         bot.send_message(message.chat.id, "Տվյալները հնարավոր չեղավ ստանալ։", reply_markup=get_keyboard())
         return
 
-    t5 = "⬆️ Վերև" if (r5 and r5["ema9"] > r5["ema21"]) else "⬇️ Ներքև"
-    t1 = "⬆️ Վերև" if r1["ema9"] > r1["ema21"] else "⬇️ Ներքև"
+    _, v1 = strict_decision(r1, r5, "M1 • 1 րոպե")
+    _, v5 = strict_decision(r5, r15, "M5 • 5 րոպե")
     digits = info["digits"]
 
     msg = (
         f"{info['btn']} | 🕒 {r1['time']}\n"
-        f"Գին․ {r1['price']:.{digits}f}\n"
-        f"• 1m թրենդ․ {t1} | RSI․ {r1['rsi']:.1f}\n"
-        f"• 5m թրենդ․ {t5}\n\n"
-        f"Վճիռ․ {verdict}"
+        f"Գին․ {r1['price']:.{digits}f}\n\n"
+        f"⚡ M1 (1 րոպե) | RSI․ {r1['rsi']:.1f}\n{v1}\n\n"
+        f"📈 M5 (5 րոպե) | RSI․ {r5['rsi']:.1f}\n{v5}"
     )
     bot.send_message(message.chat.id, msg, reply_markup=get_keyboard())
 
-@bot.message_handler(commands=["signal"])
-@bot.message_handler(func=lambda m: m.text == "🔍 Որտեղ կա մուտք (Ստուգել 6-ը)")
-def handle_scan_all(message):
-    bot.send_message(message.chat.id, "⏳ Ստուգում եմ բոլոր 6 զույգերը խիստ ֆիլտրով...")
+def scan_all(chat_id, tf="1m"):
+    bot.send_message(chat_id, f"⏳ Ստուգում եմ 6 զույգերը ({tf.upper()}) խիստ ֆիլտրով...")
+    higher_tf = "5m" if tf == "1m" else "15m"
+    label_tf = "M1 • 1 րոպե" if tf == "1m" else "M5 • 5 րոպե"
     found = []
+
     for pair_name, info in PAIRS.items():
-        r1 = fetch_indicators(info["symbol"], interval="1m")
-        r5 = fetch_indicators(info["symbol"], interval="5m")
-        signal_type, verdict = strict_decision(r1, r5)
+        r_main = fetch_indicators(info["symbol"], interval=tf)
+        r_high = fetch_indicators(info["symbol"], interval=higher_tf)
+        signal_type, verdict = strict_decision(r_main, r_high, label_tf)
         if signal_type in ("BUY", "SELL"):
             digits = info["digits"]
             found.append(
-                f"{info['btn']} | 🕒 {r1['time']}\n"
-                f"Գին․ {r1['price']:.{digits}f} | RSI․ {r1['rsi']:.1f}\n"
+                f"{info['btn']} | 🕒 {r_main['time']}\n"
+                f"Գին․ {r_main['price']:.{digits}f} | RSI․ {r_main['rsi']:.1f}\n"
                 f"{verdict}"
             )
+
     if found:
-        bot.send_message(message.chat.id, "\n\n──────────────\n\n".join(found), reply_markup=get_keyboard())
+        bot.send_message(chat_id, "\n\n──────────────\n\n".join(found), reply_markup=get_keyboard())
     else:
         bot.send_message(
-            message.chat.id,
-            "⛔ Այս պահին ոչ մի զույգի վրա խիստ մուտք չկա․ ավելի լավ է սպասել։",
+            chat_id,
+            f"⛔ Այս պահին {tf.upper()}-ով ոչ մի զույգի վրա խիստ մուտք չկա․ ավելի լավ է սպասել։",
             reply_markup=get_keyboard()
         )
+
+@bot.message_handler(commands=["signal"])
+@bot.message_handler(func=lambda m: m.text == "🔍 Ստուգել M1 (6 զույգ)")
+def handle_scan_m1(message):
+    scan_all(message.chat.id, tf="1m")
+
+@bot.message_handler(func=lambda m: m.text == "🔍 Ստուգել M5 (6 զույգ)")
+def handle_scan_m5(message):
+    scan_all(message.chat.id, tf="5m")
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
